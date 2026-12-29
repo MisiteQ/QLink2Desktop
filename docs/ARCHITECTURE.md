@@ -292,7 +292,7 @@ if (p !== '/' && !p.endsWith('/') && 末段不含 '.') {
 | 无端口（快捷方式等） | `/cgi/ThirdParty/<app>/index.cgi` | 是 |
 | 外网优先公网反代（`wan_mode=public`） | `/cgi/ThirdParty/<app>/index.cgi` | 是 |
 
-判定规则：**有真实端口就直连，没有就走 CGI 302**；但如果链接启用了「外网优先公网反代」，即使有端口也必须走 CGI —— 入口本身无法表达「外网换一个域名」，只能由脚本按请求的 `Host` 分流：内网直连本机端口，外网 302 到用户填写的反代地址。`wan_mode=fn_proxy` 虽有真实端口，但入口不声明 port（让 fnOS Nginx 反代接手），归入「无端口」的相对路径形态；`wan_mode=intranet` 与中继同属「有端口直连」，区别仅在它不强制 `allUsers=true`（见 §2.6）。
+判定规则：**有真实端口就直连，没有就走 CGI 302**；但如果链接启用了「外网优先公网反代」，即使有端口也必须走 CGI —— 入口本身无法表达「外网换一个域名」，只能由脚本按请求的 `Host` 分流：内网直连本机端口，外网 302 到用户填写的反代地址。`wan_mode=fn_proxy` 虽有真实端口，但入口不声明 port，而是通过 `gatewayPrefix` + `gatewaySocket` 挂到飞牛统一网关的 `/app/<appname>/` 下（主进程在子应用 target 目录监听 `app.sock` 并桥接到该链接的代理端口，见 `internal/gateway/bridge.go`）；`wan_mode=intranet` 与中继同属「有端口直连」，区别仅在它不强制 `allUsers=true`（见 §2.6）。
 
 **CGI 脚本是双保险的**（`fnos.cgi.go`）：
 

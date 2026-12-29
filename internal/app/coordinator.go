@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/MisiteQ/qlink2desktop/internal/discovery"
 	"github.com/MisiteQ/qlink2desktop/internal/domain"
 	"github.com/MisiteQ/qlink2desktop/internal/fnos"
+	"github.com/MisiteQ/qlink2desktop/internal/gateway"
 	"github.com/MisiteQ/qlink2desktop/internal/proxy"
 	"github.com/MisiteQ/qlink2desktop/internal/store"
 )
@@ -59,10 +61,11 @@ type job struct {
 // appcenter-cli 的动作（注册 / 注销 / 对账 / 清理）都走在自己的后台队列上，
 // 请求路径只负责受理。详见 enqueue 的注释。
 type Coordinator struct {
-	store *store.Store
-	svc   *fnos.Service
-	proxy *proxy.Manager
-	log   *slog.Logger
+	store   *store.Store
+	svc     *fnos.Service
+	proxy   *proxy.Manager
+	bridges *gateway.BridgeManager
+	log     *slog.Logger
 
 	base int
 
@@ -97,16 +100,17 @@ func NewCoordinator(st *store.Store, svc *fnos.Service, pm *proxy.Manager, base 
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &Coordinator{
-		store:  st,
-		svc:    svc,
-		proxy:  pm,
-		log:    logger,
-		base:   base,
-		ports:  make(map[string]int),
-		dials:  make(map[string]proxy.DialContextFunc),
-		root:   ctx,
-		cancel: cancel,
-		jobs:   make(chan job, jobQueueSize),
+		store:   st,
+		svc:     svc,
+		proxy:   pm,
+		bridges: gateway.NewBridgeManager(logger),
+		log:     logger,
+		base:    base,
+		ports:   make(map[string]int),
+		dials:   make(map[string]proxy.DialContextFunc),
+		root:    ctx,
+		cancel:  cancel,
+		jobs:    make(chan job, jobQueueSize),
 	}
 	svc.SetPortResolver(c.desktopPortFor)
 
@@ -257,12 +261,27 @@ func (c *Coordinator) Sync(ctx context.Context, id string) error {
 	// 都会走一遍卸载 + 安装，桌面图标会肉眼可见地闪一下。
 	if !c.svc.NeedsInstall(l) {
 		c.log.Debug("桌面图标已是最新，跳过安装", "appName", l.EffectiveAppName())
+		if usesGateway(l) {
+			if err := c.ensureBridge(l); err != nil {
+				c.log.Warn("统一网关桥接启动失败", "link", l.Name, "error", err)
+			}
+		}
 		// 必须显式落一个终态。异步路径在入队时已经把这一行写成「排队中」了，
 		// 这里若直接返回，那一行会永远停在「排队中」——一个不会自愈的假进度。
 		c.svc.MarkPhase(l.ID, l.EffectiveAppName(), domain.PhaseInstalled, "")
 		return nil
 	}
-	return c.svc.Install(ctx, fnos.InstallRequest{Link: l})
+	if err := c.svc.Install(ctx, fnos.InstallRequest{Link: l}); err != nil {
+		return err
+	}
+	// 首次安装完成后 target 目录才出现；或升级/重装重建了目录、删掉了
+	// app.sock —— 这里立即把桥接套接字补回来，避免图标刚装好却是坏的。
+	if usesGateway(l) {
+		if err := c.ensureBridge(l); err != nil {
+			c.log.Warn("统一网关桥接启动失败", "link", l.Name, "error", err)
+		}
+	}
+	return nil
 }
 
 // Remove 删除一条链接，并回收它的代理监听与桌面图标。
@@ -435,6 +454,10 @@ func (c *Coordinator) Reconcile(ctx context.Context) fnos.ReconcileResult {
 	// 2) 桌面图标对账。
 	result := c.svc.Reconcile(ctx, links)
 
+	// 2.5) 对账可能升级/重装子应用并重建 target 目录，套接字文件随之丢失，
+	// 这里再补一次守护把网关桥接重新拉起来。
+	c.EnsureRoutes()
+
 	// 注意：这里刻意不做孤儿清理。
 	//
 	// 早期版本会在每次对账时顺手 PruneOrphans，结果用户一安装本应用，
@@ -477,13 +500,19 @@ func (c *Coordinator) EnsureRoutes() {
 	for _, l := range c.store.ListLinks() {
 		if !needsProxy(l) {
 			// 已停用或不需要代理的项，顺手回收可能残留的监听。
-			if c.ProxyPort(l.ID) > 0 {
+			if c.ProxyPort(l.ID) > 0 || c.bridges.SocketPath(l.ID) != "" {
 				c.dropRoute(l.ID)
 			}
 			continue
 		}
 		if err := c.ensureRoute(l); err != nil {
 			c.log.Warn("代理守护失败", "link", l.Name, "error", err)
+			continue
+		}
+		if usesGateway(l) {
+			if err := c.ensureBridge(l); err != nil {
+				c.log.Warn("统一网关桥接守护失败", "link", l.Name, "error", err)
+			}
 		}
 	}
 }
@@ -495,6 +524,9 @@ func (c *Coordinator) EnsureRoutes() {
 func (c *Coordinator) Stop() {
 	c.cancel()
 	c.wg.Wait()
+	if c.bridges != nil {
+		c.bridges.StopAll()
+	}
 	if c.proxy != nil {
 		c.proxy.StopAll()
 	}
@@ -582,17 +614,61 @@ func (c *Coordinator) ensureRoute(l domain.Link) error {
 		return err
 	}
 
-	return c.proxy.Start(proxy.Route{
+	route := proxy.Route{
 		ID:            l.ID,
 		Port:          port,
 		Target:        target,
 		SkipTLSVerify: l.SkipTLSVerify,
 		Dial:          c.dialerFor(l),
+	}
+	if usesGateway(l) {
+		route.MountPrefix = fnos.GatewayPrefix(l.EffectiveAppName())
+	}
+	if err := c.proxy.Start(route); err != nil {
+		return err
+	}
+	if usesGateway(l) {
+		// 未安装时 target 目录还不存在，ensureBridge 会跳过；
+		// 安装完成后 Sync / Reconcile 会再次调用把它补起来。
+		if err := c.ensureBridge(l); err != nil {
+			c.log.Warn("统一网关桥接启动失败", "link", l.Name, "error", err)
+		}
+	}
+	return nil
+}
+
+// ensureBridge 确保统一网关套接字监听存在（仅 fn_proxy 链接）。
+//
+// 套接字建在子应用安装后的 target 目录（与 ui/ 同级），因为 ui/config 里
+// 声明的 gatewaySocket 是相对于该目录的 "app.sock"。
+func (c *Coordinator) ensureBridge(l domain.Link) error {
+	if c.bridges == nil || !usesGateway(l) {
+		return nil
+	}
+	port := c.ProxyPort(l.ID)
+	if port <= 0 {
+		return nil
+	}
+	appName := l.EffectiveAppName()
+	dir, ok := c.svc.InstalledDir(appName)
+	if !ok {
+		// 子应用尚未安装（或刚被用户卸载）；周期守护会在对账后重新尝试。
+		return nil
+	}
+	return c.bridges.Ensure(gateway.BridgeSpec{
+		ID:         l.ID,
+		AppName:    appName,
+		Prefix:     fnos.GatewayPrefix(appName),
+		SocketPath: filepath.Join(dir, fnos.GatewaySocketName),
+		TargetPort: port,
 	})
 }
 
 // dropRoute 停止并遗忘一条路由，让它的端口可以被重新分配。
 func (c *Coordinator) dropRoute(id string) {
+	if c.bridges != nil {
+		c.bridges.Stop(id)
+	}
 	if c.proxy != nil {
 		c.proxy.Stop(id)
 	}

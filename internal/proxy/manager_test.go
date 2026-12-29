@@ -361,6 +361,45 @@ func TestModifyResponseRewritesLocation(t *testing.T) {
 	}
 }
 
+func TestModifyResponseMountPrefixRewritesLocationAndCookies(t *testing.T) {
+	t.Parallel()
+
+	rc, backend := newBackend(t)
+	backendHost := strings.TrimPrefix(backend.URL, "http://")
+	rc.handler = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "/login?next=1")
+		w.Header().Add("Set-Cookie", "sid=xyz; Domain=192.168.1.10; Path=/; HttpOnly")
+		w.WriteHeader(http.StatusFound)
+	}
+
+	m := NewManager()
+	defer m.StopAll()
+	const mount = "/app/qlink2d.demo"
+	port := startRoute(t, m, Route{ID: "a", Port: freePort(t), Target: backend.URL, MountPrefix: mount})
+
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Get(urlOf(port, "/"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	_ = backendHost
+	if loc := resp.Header.Get("Location"); loc != mount+"/login?next=1" {
+		t.Errorf("挂载后 Location 应补前缀，实际 %q", loc)
+	}
+	cookies := resp.Header["Set-Cookie"]
+	if len(cookies) != 1 {
+		t.Fatalf("应保留 1 条 Set-Cookie，实际 %v", cookies)
+	}
+	if !strings.Contains(cookies[0], "Path="+mount+"/") {
+		t.Errorf("挂载后 Cookie Path 应收敛到前缀下，实际 %q", cookies[0])
+	}
+	if strings.Contains(strings.ToLower(cookies[0]), "domain=") {
+		t.Errorf("Cookie Domain 仍应被剥掉，实际 %q", cookies[0])
+	}
+}
+
 func TestModifyResponseRemovesFrameBlockers(t *testing.T) {
 	t.Parallel()
 

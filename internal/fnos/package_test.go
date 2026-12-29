@@ -302,6 +302,53 @@ func TestBuildPackageWANPublicUsesCGI(t *testing.T) {
 	}
 }
 
+// TestBuildPackageFnosProxyUsesGateway 锁定统一网关形态：
+// 入口声明 gatewayPrefix/gatewaySocket，URL 挂在 /app/<appname>/ 下，
+// 不再把 <appname> 直接放到根路径（否则会命中系统 /p 相册等 location）。
+func TestBuildPackageFnosProxyUsesGateway(t *testing.T) {
+	t.Parallel()
+
+	spec := baseSpec("qlink2d.port-8088-179833")
+	spec.Port = 0
+	spec.ManifestPort = 0
+	spec.Path = "/"
+	spec.WANMode = domain.WANModeFnosProxy
+
+	dir := buildInto(t, spec)
+	entry := readEntry(t, dir, spec.AppName)
+
+	wantPrefix := "/app/qlink2d.port-8088-179833"
+	if entry.GatewayPrefix != wantPrefix {
+		t.Errorf("gatewayPrefix = %q，期望 %q", entry.GatewayPrefix, wantPrefix)
+	}
+	if entry.GatewaySocket != GatewaySocketName {
+		t.Errorf("gatewaySocket = %q，期望 %q", entry.GatewaySocket, GatewaySocketName)
+	}
+	if entry.URL != wantPrefix+"/" {
+		t.Errorf("url = %q，期望 %q", entry.URL, wantPrefix+"/")
+	}
+	if entry.Protocol != "" || entry.Port != "" {
+		t.Errorf("网关入口不应声明 protocol/port，实际 protocol=%q port=%q", entry.Protocol, entry.Port)
+	}
+	if strings.HasPrefix(entry.URL, "/port-") || entry.URL == "/p/" {
+		t.Errorf("入口不应落在根路径下（会与系统 /p 等冲突），实际 %q", entry.URL)
+	}
+	if mf := parseManifest(t, dir); mf["service_port"] != "" {
+		t.Errorf("统一网关形态不应声明 service_port，实际 %q", mf["service_port"])
+	}
+	if _, err := os.Stat(filepath.Join(dir, "app", UIDir, "index.cgi")); err == nil {
+		t.Error("统一网关形态不应生成 index.cgi")
+	}
+
+	// 带访问路径时，路径拼在前缀之后。
+	spec2 := spec
+	spec2.Path = "/admin"
+	entry2 := readEntry(t, buildInto(t, spec2), spec2.AppName)
+	if entry2.URL != wantPrefix+"/admin" {
+		t.Errorf("带路径 url = %q，期望 %q", entry2.URL, wantPrefix+"/admin")
+	}
+}
+
 // TestCGIScriptWANSplitsByHost 真正执行脚本，确认内外网各走各的地址。
 //
 // 这条测试的价值在于：只断言脚本里"有 is_lan 段"是拦不住逻辑错误的

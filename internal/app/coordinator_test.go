@@ -3,8 +3,13 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -14,6 +19,7 @@ import (
 
 	"github.com/MisiteQ/qlink2desktop/internal/domain"
 	"github.com/MisiteQ/qlink2desktop/internal/fnos"
+	"github.com/MisiteQ/qlink2desktop/internal/gateway"
 	"github.com/MisiteQ/qlink2desktop/internal/proxy"
 	"github.com/MisiteQ/qlink2desktop/internal/store"
 )
@@ -33,13 +39,25 @@ func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
 }
 
+// shortTempDir 创建短路径临时目录：Unix 套接字路径有长度上限（约 108 字节），
+// t.TempDir 生成的深路径在 Windows 上很容易超限。
+func shortTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "q")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 // newTestEnv 搭一套完全内存 / 临时目录的运行环境。
 //
 // base 用不同的端口起点区分各个用例，避免并行运行时互相抢端口。
 func newTestEnv(t *testing.T, base int) *testEnv {
 	t.Helper()
 
-	root := t.TempDir()
+	root := shortTempDir(t)
 	st, err := store.Open(filepath.Join(root, "data"))
 	if err != nil {
 		t.Fatalf("打开存储失败: %v", err)
@@ -148,6 +166,9 @@ func TestNeedsProxy(t *testing.T) {
 		{"启用的端口映射需要代理", domain.Link{Kind: domain.KindProxy, Enabled: true}, true},
 		{"本机端口永不走代理", domain.Link{Kind: domain.KindLocalPort, Enabled: true}, false},
 		{"本机端口带路径也不走代理", domain.Link{Kind: domain.KindLocalPort, Enabled: true, Path: "/x"}, false},
+		{"本机端口选择统一网关时需要本机代理", domain.Link{Kind: domain.KindLocalPort, Enabled: true, WANMode: domain.WANModeFnosProxy}, true},
+		{"端口映射选择统一网关时需要本机代理", domain.Link{Kind: domain.KindProxy, Enabled: true, WANMode: domain.WANModeFnosProxy}, true},
+		{"快捷方式选择统一网关仍不占代理", domain.Link{Kind: domain.KindShortcut, Enabled: true, WANMode: domain.WANModeFnosProxy}, false},
 		{"快捷方式永不占端口", domain.Link{Kind: domain.KindShortcut, Enabled: true}, false},
 	}
 	for _, tc := range cases {
@@ -240,6 +261,97 @@ func TestSyncProxyLinkCreatesRouteAndIcon(t *testing.T) {
 	}
 	if got := entry["url"]; got != "/web" {
 		t.Fatalf("桌面入口路径 = %v，期望 /web", got)
+	}
+}
+
+// TestSyncFnosProxyUsesGatewaySocket 锁定 Issue #3 的修复链路：
+// fn_proxy 链接应生成统一网关入口（gatewayPrefix/gatewaySocket），
+// 并在子应用安装目录下建立 app.sock；经该套接字请求能剥掉 /app/<appname>
+// 前缀后转发到目标后端，同时保留浏览器 Host 到 X-Forwarded-Host。
+func TestSyncFnosProxyUsesGatewaySocket(t *testing.T) {
+	env := newTestEnv(t, 22100)
+	ctx := context.Background()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = fmt.Fprintf(w, "path=%s forwarded_host=%s", r.URL.Path, r.Header.Get("X-Forwarded-Host"))
+	}))
+	defer backend.Close()
+	u, err := url.Parse(backend.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backendPort, _ := strconv.Atoi(u.Port())
+
+	saved := env.save(t, domain.Link{
+		Name: "Nexus 网关测试", Kind: domain.KindProxy,
+		Scheme: domain.SchemeHTTP, Host: u.Hostname(), Port: backendPort, Path: "/",
+		UI: domain.UIWindow, AllUsers: true, Enabled: true,
+		WANMode: domain.WANModeFnosProxy,
+	})
+
+	if err := env.coord.Sync(ctx, saved.ID); err != nil {
+		t.Fatalf("同步失败: %v", err)
+	}
+
+	appName := saved.EffectiveAppName()
+	wantPrefix := "/app/" + appName
+	entry := env.desktopEntry(t, appName)
+	if got := entry["gatewayPrefix"]; got != wantPrefix {
+		t.Fatalf("桌面入口 gatewayPrefix = %v，期望 %q", got, wantPrefix)
+	}
+	if got := entry["gatewaySocket"]; got != fnos.GatewaySocketName {
+		t.Fatalf("桌面入口 gatewaySocket = %v，期望 %q", got, fnos.GatewaySocketName)
+	}
+	if got := entry["url"]; got != wantPrefix+"/" {
+		t.Fatalf("桌面入口 url = %v，期望 %q", got, wantPrefix+"/")
+	}
+	if _, has := entry["port"]; has {
+		t.Fatalf("网关入口不应声明 port，实际 %v", entry["port"])
+	}
+	if _, has := entry["protocol"]; has {
+		t.Fatalf("网关入口不应声明 protocol，实际 %v", entry["protocol"])
+	}
+
+	sockPath := filepath.Join(env.installRoot, appName, fnos.GatewaySocketName)
+	if !gateway.IsSocket(sockPath) {
+		t.Fatalf("子应用目录下应存在网关套接字 %s", sockPath)
+	}
+
+	// 经统一网关套接字请求：前缀应被剥掉，Host 透传给内层代理。
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "unix", sockPath)
+			},
+		},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		"http://nas.local:5666"+wantPrefix+"/hello?x=1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = "nas.local:5666"
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("经网关套接字请求失败: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("经网关套接字状态码 = %d，body=%s", resp.StatusCode, body)
+	}
+	if got := string(body); !strings.Contains(got, "path=/hello") || !strings.Contains(got, "forwarded_host=nas.local:5666") {
+		t.Fatalf("桥接请求不符合预期: %s", got)
+	}
+
+	// 停用后桥接与套接字应被清理。
+	if err := env.coord.SetEnabled(ctx, saved.ID, false); err != nil {
+		t.Fatalf("停用失败: %v", err)
+	}
+	if gateway.IsSocket(sockPath) {
+		t.Fatalf("停用后网关套接字未被清理: %s", sockPath)
 	}
 }
 

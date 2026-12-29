@@ -72,11 +72,15 @@ func newDirector(target *url.URL) func(*http.Request) {
 			}
 			req.Header.Set("X-Forwarded-For", clientIP)
 		}
-		if req.TLS != nil {
-			req.Header.Set("X-Forwarded-Proto", "https")
-		} else {
-			req.Header.Set("X-Forwarded-Proto", "http")
+		proto := req.Header.Get("X-Forwarded-Proto")
+		if proto == "" {
+			if req.TLS != nil {
+				proto = "https"
+			} else {
+				proto = "http"
+			}
 		}
+		req.Header.Set("X-Forwarded-Proto", proto)
 		if incomingHost != "" {
 			req.Header.Set("X-Forwarded-Host", incomingHost)
 		}
@@ -125,37 +129,66 @@ func schemeOf(u *url.URL) string {
 //
 //  5. **剥掉 Set-Cookie 的 Domain 属性。** 后端常带 `Domain=192.168.1.10`，
 //     浏览器会拒绝把它存到当前域名下，表现为「登录成功但一刷新就掉登录」。
-func modifyResponse(resp *http.Response) error {
-	rewriteLocation(resp)
+func modifyResponse(resp *http.Response, mountPrefix string) error {
+	rewriteLocation(resp, mountPrefix)
 
 	resp.Header.Del("X-Frame-Options")
 	relaxCSP(resp)
 	applyCORS(resp)
-	stripCookieDomain(resp)
+	stripCookieDomain(resp, mountPrefix)
 
 	return nil
 }
 
-func rewriteLocation(resp *http.Response) {
+func rewriteLocation(resp *http.Response, mountPrefix string) {
 	loc := resp.Header.Get("Location")
 	if loc == "" {
 		return
 	}
 	locURL, err := url.Parse(loc)
-	if err != nil || locURL.Host == "" {
-		return // 已经是相对路径
+	if err != nil {
+		return
 	}
-	if resp.Request != nil && resp.Request.URL != nil && !strings.EqualFold(locURL.Host, resp.Request.URL.Host) {
-		return // 跳去别的主机，不属于本代理职责
+	if locURL.Host != "" {
+		if resp.Request != nil && resp.Request.URL != nil && !strings.EqualFold(locURL.Host, resp.Request.URL.Host) {
+			return // 跳去别的主机，不属于本代理职责
+		}
+	}
+	// 只处理根相对或同主机的绝对跳转；相对路径（login、./x）保持原样。
+	if locURL.Host == "" {
+		if !strings.HasPrefix(loc, "/") || strings.HasPrefix(loc, "//") {
+			return
+		}
 	}
 	rel := locURL.RequestURI()
-	if locURL.Fragment != "" {
-		rel += "#" + locURL.Fragment
-	}
 	if rel == "" {
 		rel = "/"
 	}
+	rel = mountPath(mountPrefix, rel)
+	if locURL.Fragment != "" {
+		rel += "#" + locURL.Fragment
+	}
 	resp.Header.Set("Location", rel)
+}
+
+// mountPath 把根路径挂载到统一网关前缀之下，已带前缀则不重复拼接。
+func mountPath(prefix, p string) string {
+	if prefix == "" {
+		return p
+	}
+	if p == "" {
+		p = "/"
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	if p == prefix || strings.HasPrefix(p, prefix+"/") {
+		return p
+	}
+	if p == "/" {
+		return prefix + "/"
+	}
+	return prefix + p
 }
 
 func relaxCSP(resp *http.Response) {
@@ -195,7 +228,7 @@ func applyCORS(resp *http.Response) {
 	h.Add("Vary", "Origin")
 }
 
-func stripCookieDomain(resp *http.Response) {
+func stripCookieDomain(resp *http.Response, mountPrefix string) {
 	cookies := resp.Header["Set-Cookie"]
 	if len(cookies) == 0 {
 		return
@@ -204,12 +237,20 @@ func stripCookieDomain(resp *http.Response) {
 	for _, c := range cookies {
 		var kept []string
 		for _, attr := range strings.Split(c, ";") {
-			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(attr)), "domain=") {
+			trimmed := strings.TrimSpace(attr)
+			if trimmed == "" {
 				continue
 			}
-			if strings.TrimSpace(attr) != "" {
-				kept = append(kept, strings.TrimSpace(attr))
+			lower := strings.ToLower(trimmed)
+			if strings.HasPrefix(lower, "domain=") {
+				continue
 			}
+			if mountPrefix != "" && strings.HasPrefix(lower, "path=") {
+				val := strings.TrimSpace(trimmed[len("path="):])
+				kept = append(kept, "Path="+mountPath(mountPrefix, val))
+				continue
+			}
+			kept = append(kept, trimmed)
 		}
 		cleaned = append(cleaned, strings.Join(kept, "; "))
 	}

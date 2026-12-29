@@ -205,16 +205,22 @@ export function openLinkEditor(existing = null, preset = {}) {
           placeholder: 'https://ha.example.com',
           oninput: (e) => { model.public_url = e.target.value; },
         });
+        const publicField = h('div', { class: 'field' }, [
+          h('label', { text: '公网反代地址' }),
+          publicInput,
+          wanHint,
+        ]);
         const syncWan = () => {
+          publicField.hidden = model.wan_mode !== 'public';
           switch (model.wan_mode) {
             case 'fn_proxy':
               wanHint.textContent =
-                '入口不声明单独端口，让 fnOS Nginx / 应用设置里填的反代域名接手。' +
-                '浏览器访问的是「域名 + 子路径」，不再是公网 IP + 端口。';
+                '通过 fnOS 统一网关挂载到 /app/<应用名>/，由本应用在子应用套接字上转发，' +
+                '不占用单独端口，也不与系统路径冲突。需要目标应用支持子路径访问。';
               break;
             case 'public':
               wanHint.textContent =
-                '外网打开图标时直接跳到这里（绕过飞牛中继）；内网继续走 fnOS 反代路径。';
+                '外网打开图标时直接跳到这里（绕过飞牛中继）；内网继续走本机代理端口。';
               break;
             case 'intranet':
               wanHint.textContent =
@@ -238,16 +244,12 @@ export function openLinkEditor(existing = null, preset = {}) {
           h('div', { class: 'card-body' }, [
             h('div', { class: 'form-grid' }, [
               field('访问方式', wanSeg),
-              h('div', { class: 'field' }, [
-                h('label', { text: '公网反代地址' }),
-                publicInput,
-                wanHint,
-              ]),
+              publicField,
             ]),
             h('ul', { class: 'muted mt-2', style: { fontSize: '.78rem', paddingLeft: '1rem', lineHeight: 1.6 } }, [
               h('li', { text: '飞牛 ID：原样沿用，入口声明协议 + 端口。内网直连、外网经 FN Connect 中继。' }),
               h('li', { text: '仅内网：入口同样声明端口，但只在内网可用；关闭外网中继，让「仅管理员可见」生效。' }),
-              h('li', { text: 'fnOS 反代：入口不声明端口，让 fnOS Nginx 按子应用名反代。到 fnOS 应用设置里填反代域名后直接生效。' }),
+              h('li', { text: 'fnOS 反代：经 fnOS 统一网关挂到 /app/<应用名>/，不占单独端口、不与系统路径冲突；需目标应用支持子路径访问。' }),
               h('li', { text: '自定义公网：外网优先跳到你自己配的反代域名（如 https://ha.example.com），内网不受影响。' }),
             ]),
           ]),

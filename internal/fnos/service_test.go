@@ -630,6 +630,36 @@ func TestBuildSpecPublicWANUsesCGI(t *testing.T) {
 	}
 }
 
+func TestBuildSpecFnosProxyUsesGateway(t *testing.T) {
+	t.Parallel()
+
+	svc, _, _ := newTestService(t)
+
+	local := testLink("item-gw", "Nexus", 8088)
+	local.WANMode = domain.WANModeFnosProxy
+	local.Normalize()
+
+	spec := svc.buildSpec(local, 18009)
+	if spec.Port != 0 {
+		t.Errorf("统一网关形态入口不应声明端口，实际 %d", spec.Port)
+	}
+	if spec.ManifestPort != 0 {
+		t.Errorf("统一网关形态不应声明 service_port，实际 %d", spec.ManifestPort)
+	}
+	if got := decideRoute(spec); got != routeFnosProxy {
+		t.Errorf("统一网关形态应走 routeFnosProxy，实际 %v", got)
+	}
+
+	// 快捷方式即使误选了 fn_proxy，也必须保持 CGI 302，不能生成网关入口。
+	shortcut := domain.Link{ID: "item-gw-s", Name: "S", Kind: domain.KindShortcut,
+		Path: "https://example.com", WANMode: domain.WANModeFnosProxy}
+	shortcut.Normalize()
+	sspec := svc.buildSpec(shortcut, 0)
+	if got := decideRoute(sspec); got != routeRedirect {
+		t.Errorf("快捷方式必须保持 CGI 302，实际 %v", got)
+	}
+}
+
 func TestBuildSpecAlwaysProducesIcons(t *testing.T) {
 	t.Parallel()
 

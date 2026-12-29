@@ -41,6 +41,10 @@ type Route struct {
 	// 代理依然按普通 HTTP 转发，对上层完全透明。
 	// 为 nil 时使用 Manager 上的默认拨号器。
 	Dial DialContextFunc
+	// MountPrefix 非空表示该路由经统一网关挂在子路径下（如 /app/qlink2d.xxx）。
+	// 用于把后端返回的根绝对 Location 与 Cookie Path 调整到该前缀之下；
+	// 普通的本机端口代理保持为空，行为与历史完全一致。
+	MountPrefix string
 }
 
 // instance 是一个正在运行的代理监听。
@@ -156,11 +160,14 @@ func (m *Manager) Start(r Route) error {
 
 // buildHandler 组装请求处理链：预检 → 真实转发。
 func (m *Manager) buildHandler(r Route, target *url.URL) http.Handler {
+	mount := normalizeMount(r.MountPrefix)
 	rp := &httputil.ReverseProxy{
-		BufferPool:     m.buffers,
-		Transport:      m.newTransport(r),
-		Director:       newDirector(target),
-		ModifyResponse: modifyResponse,
+		BufferPool: m.buffers,
+		Transport:  m.newTransport(r),
+		Director:   newDirector(target),
+		ModifyResponse: func(resp *http.Response) error {
+			return modifyResponse(resp, mount)
+		},
 		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
 			m.logger.Error("反向代理转发失败", "id", r.ID, "target", r.Target, "error", err)
 			writeProxyError(w, r.Target, err)
@@ -322,7 +329,24 @@ func listenWithRetry(port int) (net.Listener, error) {
 func (r Route) equal(other Route) bool {
 	return r.Port == other.Port &&
 		r.Target == other.Target &&
-		r.SkipTLSVerify == other.SkipTLSVerify
+		r.SkipTLSVerify == other.SkipTLSVerify &&
+		normalizeMount(r.MountPrefix) == normalizeMount(other.MountPrefix)
+}
+
+// normalizeMount 把挂载前缀收敛为「/ 开头、无尾斜杠」的形式。
+func normalizeMount(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	p = strings.TrimRight(p, "/")
+	if p == "" {
+		return ""
+	}
+	return p
 }
 
 // newBufferPool 是 httputil.BufferPool 的简单实现，避免每次转发都新分配 32KB。

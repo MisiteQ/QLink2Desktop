@@ -69,6 +69,11 @@ func sortLinksForAllocation(links []domain.Link) []domain.Link {
 	return out
 }
 
+// usesGateway 报告该链接是否走飞牛统一网关（fn_proxy 模式且不是网址快捷方式）。
+func usesGateway(l domain.Link) bool {
+	return l.Kind != domain.KindShortcut && l.WANMode == domain.WANModeFnosProxy
+}
+
 // needsProxy 报告该链接是否需要由本机拉起一个反向代理监听。
 //
 // 这是「端口是运行态、不是定义」这条原则的落地点：
@@ -76,6 +81,11 @@ func sortLinksForAllocation(links []domain.Link) []domain.Link {
 func needsProxy(l domain.Link) bool {
 	if !l.Enabled {
 		return false
+	}
+	// 统一网关形态无论本机端口还是端口映射都要经过本机代理：
+	// 网关套接字只是桥接层，真正的转发、CORS、自签跳过都在 proxy 里完成。
+	if usesGateway(l) {
+		return true
 	}
 	switch l.Kind {
 	case domain.KindProxy:

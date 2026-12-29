@@ -27,12 +27,11 @@ type PackageSpec struct {
 	Title   string
 	Desc    string
 
-	// Port > 0 走「直连端口」模式（入口声明 port）；Port == 0 走 CGI 或 fnOS 反代。
+	// Port > 0 走「直连端口」模式（入口声明 port）；Port == 0 走 CGI 或统一网关。
 	Port int
 	// ManifestPort 是 manifest 里要声明的 service_port。
-	// routeDirect 时通常等于 Port；routeFnosProxy / routeRedirect 时
-	// 也可能有值（让 fnOS Nginx 知道反代到哪）。
-	// 为 0 表示不声明 service_port（例如纯快捷方式、没有真实后端的场景）。
+	// routeDirect 时通常等于 Port；routeRedirect（公网分流）时也可能有值。
+	// 为 0 表示不声明 service_port（纯快捷方式、统一网关形态）。
 	ManifestPort int
 	// Scheme/Path 用于端口 / fnOS 反代模式；ShortcutURL 用于 CGI 模式。
 	Scheme      string
@@ -60,7 +59,7 @@ type routeMode int
 const (
 	routeDirect    routeMode = iota // 直接声明 protocol + port + url（保留既有形态）
 	routeRedirect                   // CGI 302 跳转
-	routeFnosProxy                  // fnOS 内置 Nginx 反代（入口不声明 port，让 fnOS 自己反代到 service_port）
+	routeFnosProxy                  // 飞牛统一网关（gatewayPrefix + gatewaySocket，不声明 port）
 )
 
 // decideRoute 是三种模式唯一的判定入口。
@@ -71,11 +70,11 @@ const (
 //     入口没有地方能直接换外网域名，只能让 CGI 脚本按访问来源分流
 //     （外网 302 到用户反代域名，内网回到 fnOS 反代路径或本机端口）。
 //
-//  2. WANModeFnosProxy           → routeFnosProxy
-//     入口不声明 port、protocol 留空（自适应），只写相对路径。
-//     manifest 里永远声明 service_port 让 fnOS Nginx 反代接手。
-//     浏览器拼出来的是 hostname + 子路径（没有端口），
-//     用户再到 fnOS 应用设置里填反代域名 / 子域名反代即可。
+//  2. WANModeFnosProxy           → routeFnosProxy（飞牛统一网关）
+//     入口不声明 port、protocol 留空（自适应），通过 gatewayPrefix +
+//     gatewaySocket 挂到 /app/<appname>/，由 QLink2Desktop 主进程在
+//     子应用 target 目录监听套接字并转发到该链接的代理端口。
+//     不再把 <appname> 直接放到根路径，避免与 fnOS 系统 location /p 等冲突。
 //
 //  3. Port > 0（WANModeRelay / WANModeIntranet） → routeDirect
 //     保留既有形态：入口声明 protocol + port + url。
@@ -247,15 +246,17 @@ func writeManifest(dir string, spec PackageSpec) error {
 // 字段名与官方「应用入口」文档逐条对应；未使用的字段靠 omitempty 省略，
 // 避免写入空串被飞牛误判为「显式声明了一个空协议」。
 type uiEntry struct {
-	Title     string   `json:"title"`
-	Icon      string   `json:"icon"`
-	Type      string   `json:"type"`
-	Protocol  string   `json:"protocol,omitempty"`
-	Port      string   `json:"port,omitempty"`
-	URL       string   `json:"url"`
-	AllUsers  bool     `json:"allUsers"`
-	NoDisplay bool     `json:"noDisplay"`
-	FileTypes []string `json:"fileTypes,omitempty"`
+	Title         string   `json:"title"`
+	Icon          string   `json:"icon"`
+	Type          string   `json:"type"`
+	Protocol      string   `json:"protocol,omitempty"`
+	Port          string   `json:"port,omitempty"`
+	URL           string   `json:"url"`
+	GatewayPrefix string   `json:"gatewayPrefix,omitempty"`
+	GatewaySocket string   `json:"gatewaySocket,omitempty"`
+	AllUsers      bool     `json:"allUsers"`
+	NoDisplay     bool     `json:"noDisplay"`
+	FileTypes     []string `json:"fileTypes,omitempty"`
 }
 
 // Equal 逐字段比较两个入口定义。
@@ -270,6 +271,8 @@ func (e uiEntry) Equal(other uiEntry) bool {
 		e.Protocol != other.Protocol ||
 		e.Port != other.Port ||
 		e.URL != other.URL ||
+		e.GatewayPrefix != other.GatewayPrefix ||
+		e.GatewaySocket != other.GatewaySocket ||
 		e.AllUsers != other.AllUsers ||
 		e.NoDisplay != other.NoDisplay {
 		return false
@@ -329,11 +332,14 @@ func BuildUIEntry(spec PackageSpec) uiEntry {
 		}
 
 	case routeFnosProxy:
-		// fnOS 内置反代形态：入口不声明 port、protocol 留空让 fnOS 自适应，
-		// 只写相对路径。manifest 里声明 service_port 让 fnOS Nginx 把
-		// 这个入口反代到目标端口。浏览器拼出来的就是 hostname + 子路径，
-		// 没有单独端口。
-		entry.URL = proxyEntryPath(spec.AppName, spec.Path)
+		// 飞牛统一网关形态：入口不声明 port、protocol 留空让 fnOS 自适应，
+		// 通过 gatewayPrefix + gatewaySocket 挂到 /app/<appname>/。
+		// 网关把请求转到子应用 target 目录下的 app.sock，由 QLink2Desktop
+		// 主进程里的桥接器转发到该链接的代理端口；路径不再落在根路径下，
+		// 不会与系统 Nginx 的 /p（相册）等 location 冲突。
+		entry.GatewayPrefix = GatewayPrefix(spec.AppName)
+		entry.GatewaySocket = GatewaySocketName
+		entry.URL = gatewayEntryPath(spec.AppName, spec.Path)
 
 	default:
 		// CGI 跳转经由 CGI 入口，此时不声明端口与协议。
@@ -346,21 +352,26 @@ func BuildUIEntry(spec PackageSpec) uiEntry {
 	return entry
 }
 
-// proxyEntryPath 为 fnOS 反代形态生成入口 url。
+// GatewaySocketName 是子应用统一网关套接字的文件名。
+// 套接字位于子应用安装后的 target 目录（与 ui/ 同级）。
+const GatewaySocketName = "app.sock"
+
+// GatewayPrefix 返回子应用接入飞牛统一网关的路径前缀。
 //
-// 我们这里约定子应用入口的反代路径前缀就是 appname（小写，去掉 qlink2d. 前缀），
-// 这样 fnOS Nginx 可以按路径前缀反代：
-//
-//	https://NAS-域名/<appname-path-prefix>/  →  127.0.0.1:service_port/
-//
-// 用户可以在 fnOS 应用设置里给应用单独配子域名反代，也可以直接走
-// 路径反代。两种反代形态共存，浏览器看到的都是"没有单独端口"的干净 URL。
-func proxyEntryPath(appName, userPath string) string {
-	prefix := strings.TrimPrefix(appName, "qlink2d.")
-	prefix = strings.ToLower(strings.TrimSpace(prefix))
-	if prefix == "" {
-		prefix = "app"
+// 统一网关把 gatewayPrefix 下的请求转发到 gatewaySocket，因此入口 URL、
+// ui/config 的 gatewayPrefix / gatewaySocket 以及主进程的桥接前缀必须
+// 全部由这一处生成，避免三处各算一份导致“能打开但资源全 404”。
+func GatewayPrefix(appName string) string {
+	name := strings.TrimSpace(appName)
+	if name == "" {
+		name = "app"
 	}
+	return "/app/" + name
+}
+
+// gatewayEntryPath 为统一网关形态生成入口 url：<gatewayPrefix><userPath>。
+func gatewayEntryPath(appName, userPath string) string {
+	prefix := GatewayPrefix(appName)
 	userPath = strings.TrimSpace(userPath)
 	if userPath == "" {
 		userPath = "/"
@@ -368,10 +379,10 @@ func proxyEntryPath(appName, userPath string) string {
 	if !strings.HasPrefix(userPath, "/") {
 		userPath = "/" + userPath
 	}
-	if prefix == "/" {
-		return userPath
+	if userPath == "/" {
+		return prefix + "/"
 	}
-	return "/" + prefix + userPath
+	return prefix + userPath
 }
 
 func writeUIConfig(dir string, spec PackageSpec) error {

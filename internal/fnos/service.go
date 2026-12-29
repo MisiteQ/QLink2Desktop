@@ -415,22 +415,23 @@ func (s *Service) buildSpec(l domain.Link, portOverride int) PackageSpec {
 		spec.ManifestPort = 0 // 纯快捷方式不需要 fnOS 反代
 	}
 
-	switch l.WANMode {
-	case domain.WANModeFnosProxy:
-		// fnOS 反代形态：入口不声明 port，让 fnOS Nginx / 子域名反代接手。
-		// manifest 仍然声明 service_port 让 fnOS 知道反代到哪。
+	switch {
+	case l.Kind != domain.KindShortcut && l.WANMode == domain.WANModeFnosProxy:
+		// 统一网关形态：入口不声明 port，改由 gatewayPrefix + gatewaySocket
+		// 挂到 /app/<appname>/，由主进程监听套接字转发到代理端口。
+		// 不再依赖 fnOS Nginx 按 service_port 自动反代，因此也不声明 service_port。
 		spec.WANMode = domain.WANModeFnosProxy
 		spec.Port = 0
-		// ManifestPort 保持 port 不变（让 fnOS Nginx 反代到真实端口）。
+		spec.ManifestPort = 0
 
-	case domain.WANModeIntranet:
+	case l.WANMode == domain.WANModeIntranet:
 		// 仅内网：入口仍声明端口（路由形态与中继一致，走 routeDirect），
 		// 但 BuildUIEntry 不会再强制 allUsers=true，用户的「仅管理员可见」生效。
 		// 代价是放弃外网 FN Connect 中继——外网经中继将打不开该图标。
 		spec.WANMode = domain.WANModeIntranet
 		// Port / ManifestPort 保持原值。
 
-	case domain.WANModePublic:
+	case l.WANMode == domain.WANModePublic:
 		// 外网优先走公网反代：入口走 CGI 分流，外网 302 到用户反代域名，
 		// 内网回到本机端口。manifest 里仍然声明 service_port，
 		// 让 fnOS Nginx 反代到内网端口（CGI 脚本内网分支走这个路径）。
@@ -948,6 +949,21 @@ func (s *Service) SetInstallRoots(roots []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.installRoots = roots
+}
+
+// InstalledDir 返回子应用安装后的目标目录（包含 ui/ 的那一层）。
+//
+// 统一网关套接字就建在这里（gatewaySocket 的 "app.sock" 相对于该目录）。
+// 与 readInstalledEntry 使用同一套路径推导：找到 ui/config 的目录即可信，
+// 避免写 socket 与读配置各算一份路径导致“配置在 A、socket 在 B”。
+func (s *Service) InstalledDir(appName string) (string, bool) {
+	rel := filepath.FromSlash(UIDir + "/config")
+	for _, dir := range s.installDirsFor(appName) {
+		if fi, err := os.Stat(filepath.Join(dir, rel)); err == nil && !fi.IsDir() {
+			return dir, true
+		}
+	}
+	return "", false
 }
 
 // readInstalledEntry 读取已安装应用的桌面入口定义。
